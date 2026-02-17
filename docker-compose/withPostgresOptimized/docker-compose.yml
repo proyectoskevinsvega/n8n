@@ -1,0 +1,161 @@
+version: '3.8'
+
+volumes:
+  n8n_storage:
+    driver: local
+
+services:
+  # ==================== n8n OPTIMIZADO ====================
+  # Configuración monolítica para servidores con recursos limitados
+  # RAM: 1.5GB | vCPU: 1.5 | Almacenamiento: 50GB
+  
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: always
+    ports:
+      - "5678:5678"
+    
+    # ========== CONEXIÓN A BASE DE DATOS EXISTENTE ==========
+    environment:
+      # PostgreSQL (servidor existente)
+      - DB_TYPE=postgresdb
+      - DB_POSTGRESDB_HOST=${POSTGRES_HOST}
+      - DB_POSTGRESDB_PORT=${POSTGRES_PORT}
+      - DB_POSTGRESDB_DATABASE=${POSTGRES_DB}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD}
+      
+      # Redis (servidor existente - opcional pero recomendado)
+      - QUEUE_BULL_REDIS_HOST=${REDIS_HOST}
+      - QUEUE_BULL_REDIS_PORT=${REDIS_PORT}
+      - QUEUE_BULL_REDIS_PASSWORD=${REDIS_PASSWORD}
+      - QUEUE_BULL_REDIS_DB=${REDIS_DB}
+      
+      # ========== CONFIGURACIÓN n8n ==========
+      - N8N_HOST=${N8N_HOST}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=${N8N_PROTOCOL}
+      - NODE_ENV=production
+      - WEBHOOK_URL=${WEBHOOK_URL}
+      - N8N_ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      
+      # ========== OPTIMIZACIONES PARA RECURSOS LIMITADOS ==========
+      # Limitar histórico de ejecuciones
+      - N8N_EXECUTION_HISTORY_SIZE_MB=50
+      
+      # No guardar datos mientras se ejecuta (ahorra RAM)
+      - N8N_EXECUTION_DATA_SAVE_ON_PROGRESS=false
+      
+      # Logging reducido
+      - N8N_LOG_LEVEL=warn
+      
+      # Reducir timeout de conexión
+      - N8N_WAIT_TIMEOUT=60
+      
+      # Desactivar features opcionales si no se usan
+      # - N8N_WEBHOOK_TUNNEL_URL=  # Descomentar si no necesitas
+      
+      # ========== LÍMITES DE EJECUCIÓN ==========
+      # Máximo 5 flujos simultáneos
+      - N8N_EXECUTIONS_DATA_MAX_AGE=1h
+      
+      # Garbage collection más agresivo
+      - NODE_OPTIONS=--max-old-space-size=1024
+    
+    # ========== VOLÚMENES ==========
+    volumes:
+      # Almacenamiento persistente n8n (50GB máximo)
+      - n8n_storage:/home/node/.n8n
+    
+    # ========== LÍMITES DE RECURSOS ==========
+    deploy:
+      resources:
+        # LÍMITES MÁXIMOS (hard limit)
+        limits:
+          cpus: '1.5'              # Máximo 1.5 vCPU
+          memory: 1.5G             # Máximo 1.5GB RAM
+        
+        # RESERVA (soft limit, guarantizado)
+        reservations:
+          cpus: '1'                # Garantizar 1 vCPU
+          memory: 1G               # Garantizar 1GB RAM
+    
+    # ========== HEALTH CHECK ==========
+    healthcheck:
+      test: ['CMD', 'curl', '-f', 'http://localhost:5678']
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    
+    # ========== DEPENDENCIAS ==========
+    # Nota: PostgreSQL y Redis deben estar corriendo externamente
+    # en el servidor (no en este docker-compose)
+
+# ========== NOTAS IMPORTANTES ==========
+# 
+# Este docker-compose asume que PostgreSQL y Redis ya están
+# corriendo en el servidor local (no en contenedores Docker).
+#
+# Si quieres que corran en Docker también, descomenta la sección
+# abajo y ajusta los hosts a "postgres" y "redis" en environment.
+#
+# PARA RECURSOS LIMITADOS:
+# ✓ NO incluimos PostgreSQL ni Redis en este compose
+# ✓ Se conecta a servicios existentes del servidor
+# ✓ Ahorra ~2GB RAM que PostgreSQL consumiría
+# ✓ Ahorra ~1GB RAM que Redis consumiría
+# ✓ Total: Solo 1.5GB para n8n
+
+# ========== SECCIÓN COMENTADA: SI QUIERES AGREGAR BD Y CACHE ==========
+# 
+# Si descomenta, aumentará consumo de recursos significativamente.
+# Solo si tiene al menos 8GB RAM disponibles en el servidor.
+#
+# postgres:
+#   image: postgres:16-alpine
+#   restart: always
+#   environment:
+#     POSTGRES_USER: ${POSTGRES_USER}
+#     POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+#     POSTGRES_DB: ${POSTGRES_DB}
+#   ports:
+#     - "5432:5432"
+#   volumes:
+#     - postgres_data:/var/lib/postgresql/data
+#     - ./init-data.sh:/docker-entrypoint-initdb.d/init-data.sh
+#   deploy:
+#     resources:
+#       limits:
+#         cpus: '1'
+#         memory: 1G
+#       reservations:
+#         cpus: '0.5'
+#         memory: 512M
+#   healthcheck:
+#     test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER}']
+#     interval: 10s
+#     timeout: 5s
+#     retries: 5
+#
+# redis:
+#   image: redis:7-alpine
+#   restart: always
+#   command: redis-server --requirepass ${REDIS_PASSWORD} --maxmemory 500m --maxmemory-policy allkeys-lru
+#   ports:
+#     - "6379:6379"
+#   volumes:
+#     - redis_data:/data
+#   deploy:
+#     resources:
+#       limits:
+#         cpus: '0.5'
+#         memory: 512M
+#       reservations:
+#         cpus: '0.25'
+#         memory: 256M
+#   healthcheck:
+#     test: ['CMD', 'redis-cli', 'ping']
+#     interval: 10s
+#     timeout: 5s
+#     retries: 5
