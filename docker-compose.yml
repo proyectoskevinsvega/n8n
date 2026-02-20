@@ -1,0 +1,202 @@
+# =============================================================================
+# docker-compose.yml — n8n en modo queue con workers escalables
+#
+# PostgreSQL y Redis son EXTERNOS — no se instalan aquí.
+# Configura sus conexiones en el .env antes de arrancar.
+#
+# Uso rápido:
+#   cp env.example .env && nano .env
+#   make start
+#   make scale N=3     # escalar a 3 workers
+# =============================================================================
+
+# ── Variables comunes compartidas entre n8n-main y n8n-worker ─────────────────
+x-n8n-common: &n8n-common
+  image: docker.n8n.io/n8nio/n8n:${N8N_VERSION:-latest}
+  restart: unless-stopped
+
+  environment:
+    # ── Base de datos (PostgreSQL externo) ──────────────────────────────────
+    DB_TYPE: postgresdb
+    DB_POSTGRESDB_HOST: ${POSTGRES_HOST}
+    DB_POSTGRESDB_PORT: ${POSTGRES_PORT:-5432}
+    DB_POSTGRESDB_DATABASE: ${POSTGRES_DB}
+    DB_POSTGRESDB_USER: ${POSTGRES_USER}
+    DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+    DB_POSTGRESDB_SSL: ${POSTGRES_SSL:-false}
+
+    # ── Cola de tareas (Redis externo) ─────────────────────────────────────
+    EXECUTIONS_MODE: queue
+    QUEUE_BULL_REDIS_HOST: ${REDIS_HOST}
+    QUEUE_BULL_REDIS_PORT: ${REDIS_PORT:-6379}
+    QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+    QUEUE_BULL_REDIS_DB: ${REDIS_DB:-0}
+    QUEUE_BULL_REDIS_TLS: ${REDIS_TLS:-false}
+    QUEUE_HEALTH_CHECK_ACTIVE: "true"
+
+    # ── n8n — Configuración general ─────────────────────────────────────────
+    N8N_HOST: ${N8N_HOST}
+    N8N_PORT: "5678"
+    N8N_PROTOCOL: ${N8N_PROTOCOL:-https}
+    N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+    WEBHOOK_URL: ${WEBHOOK_URL}
+    N8N_EDITOR_BASE_URL: ${N8N_EDITOR_BASE_URL:-}
+
+    # ── Seguridad ───────────────────────────────────────────────────────────
+    N8N_BASIC_AUTH_ACTIVE: ${N8N_BASIC_AUTH_ACTIVE:-false}
+    N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER:-}
+    N8N_BASIC_AUTH_PASSWORD: ${N8N_BASIC_AUTH_PASSWORD:-}
+
+    # ── Logging ─────────────────────────────────────────────────────────────
+    N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+    N8N_LOG_OUTPUT: ${N8N_LOG_OUTPUT:-console}
+
+    # ── Ejecuciones ─────────────────────────────────────────────────────────
+    EXECUTIONS_DATA_SAVE_ON_ERROR: ${EXECUTIONS_DATA_SAVE_ON_ERROR:-all}
+    EXECUTIONS_DATA_SAVE_ON_SUCCESS: ${EXECUTIONS_DATA_SAVE_ON_SUCCESS:-none}
+    EXECUTIONS_DATA_SAVE_ON_PROGRESS: ${EXECUTIONS_DATA_SAVE_ON_PROGRESS:-false}
+    EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-168}
+    EXECUTIONS_DATA_PRUNE: "true"
+
+    # ── Timezone ────────────────────────────────────────────────────────────
+    GENERIC_TIMEZONE: ${TIMEZONE:-America/Bogota}
+    TZ: ${TIMEZONE:-America/Bogota}
+
+    # ── Node.js ─────────────────────────────────────────────────────────────
+    NODE_OPTIONS: --max-old-space-size=${N8N_MAX_MEMORY_MB:-1024}
+    NODE_ENV: production
+
+  volumes:
+    - n8n_storage:/home/node/.n8n
+
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "5"
+
+# ── Servicios ─────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── n8n principal — gestiona webhooks, UI y programación ──────────────────
+  n8n:
+    <<: *n8n-common
+    container_name: n8n-main
+    ports:
+      - "${N8N_PORT:-5678}:5678"
+    environment:
+      # Hereda todo de x-n8n-common y añade:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: ${POSTGRES_HOST}
+      DB_POSTGRESDB_PORT: ${POSTGRES_PORT:-5432}
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_POSTGRESDB_SSL: ${POSTGRES_SSL:-false}
+      EXECUTIONS_MODE: queue
+      QUEUE_BULL_REDIS_HOST: ${REDIS_HOST}
+      QUEUE_BULL_REDIS_PORT: ${REDIS_PORT:-6379}
+      QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      QUEUE_BULL_REDIS_DB: ${REDIS_DB:-0}
+      QUEUE_BULL_REDIS_TLS: ${REDIS_TLS:-false}
+      QUEUE_HEALTH_CHECK_ACTIVE: "true"
+      N8N_HOST: ${N8N_HOST}
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-https}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      WEBHOOK_URL: ${WEBHOOK_URL}
+      N8N_EDITOR_BASE_URL: ${N8N_EDITOR_BASE_URL:-}
+      N8N_BASIC_AUTH_ACTIVE: ${N8N_BASIC_AUTH_ACTIVE:-false}
+      N8N_BASIC_AUTH_USER: ${N8N_BASIC_AUTH_USER:-}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_BASIC_AUTH_PASSWORD:-}
+      N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+      N8N_LOG_OUTPUT: ${N8N_LOG_OUTPUT:-console}
+      EXECUTIONS_DATA_SAVE_ON_ERROR: ${EXECUTIONS_DATA_SAVE_ON_ERROR:-all}
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: ${EXECUTIONS_DATA_SAVE_ON_SUCCESS:-none}
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: ${EXECUTIONS_DATA_SAVE_ON_PROGRESS:-false}
+      EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-168}
+      EXECUTIONS_DATA_PRUNE: "true"
+      GENERIC_TIMEZONE: ${TIMEZONE:-America/Bogota}
+      TZ: ${TIMEZONE:-America/Bogota}
+      NODE_OPTIONS: --max-old-space-size=${N8N_MAX_MEMORY_MB:-1024}
+      NODE_ENV: production
+      # El proceso main NO ejecuta workflows — solo UI, webhooks y scheduler
+      # Workers se encargan de las ejecuciones
+      N8N_DISABLE_PRODUCTION_MAIN_PROCESS: "true"
+
+    deploy:
+      resources:
+        limits:
+          cpus: "${N8N_MAIN_CPU_LIMIT:-1.0}"
+          memory: "${N8N_MAIN_MEM_LIMIT:-1G}"
+        reservations:
+          cpus: "${N8N_MAIN_CPU_RESERVE:-0.5}"
+          memory: "${N8N_MAIN_MEM_RESERVE:-512M}"
+
+    healthcheck:
+      test: [ "CMD", "wget", "--spider", "-q", "http://localhost:5678/healthz" ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # ── n8n workers — ejecutan los workflows de la cola Redis ─────────────────
+  n8n-worker:
+    <<: *n8n-common
+    # Sin container_name para permitir múltiples réplicas
+    command: worker
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: ${POSTGRES_HOST}
+      DB_POSTGRESDB_PORT: ${POSTGRES_PORT:-5432}
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_POSTGRESDB_SSL: ${POSTGRES_SSL:-false}
+      EXECUTIONS_MODE: queue
+      QUEUE_BULL_REDIS_HOST: ${REDIS_HOST}
+      QUEUE_BULL_REDIS_PORT: ${REDIS_PORT:-6379}
+      QUEUE_BULL_REDIS_PASSWORD: ${REDIS_PASSWORD}
+      QUEUE_BULL_REDIS_DB: ${REDIS_DB:-0}
+      QUEUE_BULL_REDIS_TLS: ${REDIS_TLS:-false}
+      QUEUE_HEALTH_CHECK_ACTIVE: "true"
+      N8N_HOST: ${N8N_HOST}
+      N8N_PORT: "5678"
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-https}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+      WEBHOOK_URL: ${WEBHOOK_URL}
+      N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+      N8N_LOG_OUTPUT: ${N8N_LOG_OUTPUT:-console}
+      EXECUTIONS_DATA_SAVE_ON_ERROR: ${EXECUTIONS_DATA_SAVE_ON_ERROR:-all}
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: ${EXECUTIONS_DATA_SAVE_ON_SUCCESS:-none}
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: ${EXECUTIONS_DATA_SAVE_ON_PROGRESS:-false}
+      EXECUTIONS_DATA_MAX_AGE: ${EXECUTIONS_DATA_MAX_AGE:-168}
+      EXECUTIONS_DATA_PRUNE: "true"
+      GENERIC_TIMEZONE: ${TIMEZONE:-America/Bogota}
+      TZ: ${TIMEZONE:-America/Bogota}
+      NODE_OPTIONS: --max-old-space-size=${N8N_WORKER_MEMORY_MB:-512}
+      NODE_ENV: production
+
+    deploy:
+      replicas: ${N8N_WORKER_REPLICAS:-2}
+      resources:
+        limits:
+          cpus: "${N8N_WORKER_CPU_LIMIT:-1.0}"
+          memory: "${N8N_WORKER_MEM_LIMIT:-768M}"
+        reservations:
+          cpus: "${N8N_WORKER_CPU_RESERVE:-0.25}"
+          memory: "${N8N_WORKER_MEM_RESERVE:-256M}"
+
+    healthcheck:
+      test: [ "CMD-SHELL", "n8n worker:status 2>/dev/null || exit 0" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+# ── Volúmenes ─────────────────────────────────────────────────────────────────
+
+volumes:
+  n8n_storage:
+    driver: local

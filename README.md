@@ -1,618 +1,384 @@
-# n8n Hosting - Guía Completa de Despliegue
+# n8n — Producción escalable con workers
 
-## 🎯 Bienvenida
+Configuración profesional de n8n en modo **queue** con workers horizontalmente escalables.
 
-Este repositorio contiene **configuraciones profesionales de Docker y Kubernetes** para desplegar **n8n** (plataforma de automatización de flujos de trabajo) en producción con diferentes niveles de complejidad y escalabilidad.
-
-**n8n** es una plataforma open-source de automatización que permite crear y ejecutar flujos de trabajo complejos sin necesidad de código, integrando cientos de aplicaciones y servicios.
+- 🏗️ **Infraestructura**: Terraform para AWS, Azure, OVHcloud
+- 🐳 **Contenedores**: Docker Compose con n8n-main + n8n-workers
+- 🗄️ **Almacenamiento**: PostgreSQL y Redis externos
+- 🔐 **Networking**: Tailscale/Headscale para acceso seguro
 
 ---
 
-## 📋 Contenido del Repositorio
+## Estructura del Proyecto
 
 ```
-n8n-hosting-main/
-├── README.md                       # Este archivo (general)
+n8n/
+├── README.md                  ← Este archivo
+├── docker-compose.yml         ← n8n-main + n8n-worker(s)
+├── env.example                ← plantilla documentada
+├── .env                       ← tu configuración (git ignorada)
+├── Makefile                   ← comandos operativos
 │
-├── docker-compose/                 # Despliegues Docker Compose
-│   ├── withPostgres/
-│   │   ├── README_ES.md           📖 Guía profesional en español
-│   │   ├── docker-compose.yml
-│   │   ├── .env
-│   │   └── init-data.sh
-│   │
-│   ├── withPostgresAndWorker/
-│   │   ├── README_ES.md           📖 Guía profesional en español
-│   │   ├── docker-compose.yml
-│   │   ├── .env
-│   │   └── init-data.sh
-│   │
-│   ├── subfolderWithSSL/
-│   │   ├── README_ES.md           📖 Guía profesional en español
-│   │   ├── docker-compose.yml
-│   │   └── .env
-│   │
-│   └── withPostgresOptimized/     ⭐ NUEVO - Recursos limitados
-│       ├── README_ES.md           📖 Guía profesional en español
-│       ├── docker-compose.yml
-│       ├── .env
-│       └── init-data.sh
+├── scripts/
+│   ├── start.sh               ← arrancar con validación previa
+│   ├── scale-workers.sh       ← escalar workers en caliente
+│   └── verify.sh              ← verificar el stack completo
 │
-├── docker-caddy/                   # Despliegue con Caddy
-│   ├── README_ES.md               📖 Documentación general
-│   ├── docker-compose.yml
-│   ├── .env
-│   │
-│   ├── caddy_config/
-│   │   ├── README_ES.md           📖 Configuración Caddyfile
-│   │   ├── Caddyfile
-│   │   └── .gitkeep
-│   │
-│   └── local_files/
-│       ├── README_ES.md           📖 Almacenamiento compartido
-│       └── .gitkeep
+├── docker-compose/            ← configuraciones upstream de n8n
+├── docker-caddy/              ← proxy inverso + HTTPS
+├── kubernetes/                ← manifiestos Kubernetes (opcional)
 │
-└── kubernetes/
-    ├── README_ES.md               📖 Guía Kubernetes profesional
-    ├── namespace.yaml
-    ├── postgres-*.yaml
-    ├── n8n-*.yaml
-    └── LICENSE
+└── terraform/                 ← 🚀 Infraestructura como código
+    ├── README.md              ← guía de Terraform
+    ├── cloud-init.sh          ← script de inicialización VM
+    ├── aws/                   ← EC2 en AWS
+    │   ├── main.tf
+    │   ├── variables.tf
+    │   ├── outputs.tf
+    │   └── terraform.tfvars   ← editar con tus datos
+    ├── azure/                 ← VM en Azure
+    │   ├── main.tf
+    │   ├── variables.tf
+    │   ├── outputs.tf
+    │   └── terraform.tfvars   ← editar con tus datos
+    └── ovhcloud/              ← Instancia en OVHcloud
+        ├── main.tf
+        ├── variables.tf
+        ├── outputs.tf
+        └── terraform.tfvars   ← editar con tus datos
 ```
 
 ---
 
-## 🚀 Inicio Rápido - Acceso a Documentación
+## Arquitectura
 
-### 📚 Documentación Completa por Sección
+```
+Internet
+    │
+    ▼
+Proxy inverso (Caddy/Nginx + TLS)
+    │
+    ├─ n8n-main  ← UI, webhooks, scheduler
+    │             (N8N_DISABLE_PRODUCTION_MAIN_PROCESS=true)
+    │
+    └─ n8n-worker × N  ← ejecutan los workflows de la cola
+         │
+         ├── PostgreSQL externo  (almacenamiento)
+         └── Redis externo       (cola de trabajos)
 
-| Configuración | Descripción | Documentación |
+         ↓ (Acceso seguro)
+
+Headscale/Tailscale ← Red privada (100.64.x.x)
+```
+
+> El proceso main **no ejecuta workflows** — solo gestiona la UI, los webhooks y el scheduler. Los workers consumen la cola de Redis y ejecutan los flujos. Esto evita que la UI se congele con ejecuciones pesadas.
+
+---
+
+## 🚀 Despliegue con Terraform (Infraestructura)
+
+### Paso 1: Provisionar la VPS
+
+Elige tu proveedor cloud:
+
+```bash
+cd terraform/aws      # o azure/ u ovhcloud/
+terraform init
+terraform plan -var-file="terraform.tfvars"
+terraform apply -var-file="terraform.tfvars"
+```
+
+Este paso:
+- ✅ Crea una VM con Docker preinstalado
+- ✅ Instala Tailscale y conecta a tu red Headscale
+- ✅ Configura firewall (UFW) — solo SSH + WireGuard
+- ✅ Genera IP privada Headscale (100.64.x.x)
+
+**Después del apply:**
+```bash
+terraform output   # mostrar IP pública y DNS
+```
+
+Espera ~2 min para que cloud-init termine, luego verifica en Headscale:
+```bash
+ssh ubuntu@<IP-pública> "tailscale status"
+```
+
+### Paso 2: Configurar Headscale
+
+Anota la IP Headscale del servidor (ej: `100.64.0.5`):
+```bash
+# En tu repo GitHub
+# Settings > Secrets > New repository secret
+# N8N_SERVER_IP = 100.64.0.5
+```
+
+---
+
+## 📦 Instalación de n8n en la VPS
+
+### Opción A: Despliegue manual (SSH + git)
+
+```bash
+# 1. Conectar a la VPS (via Tailscale o IP pública)
+ssh ubuntu@<tailscale-ip>
+
+# 2. Clonar el repositorio
+git clone https://github.com/tu-usuario/repo.git
+cd repo/n8n
+
+# 3. Configurar variables de entorno
+cp env.example .env
+nano .env
+
+# Editar PostgreSQL y Redis (si están en otra VPS vía Headscale):
+# POSTGRES_HOST=100.64.0.x
+# REDIS_HOST=100.64.0.y
+
+# 4. Arrancar
+make start
+make verify
+```
+
+### Opción B: Despliegue automático (GitHub Actions)
+
+Configura un workflow en GitHub Actions que:
+1. Conecte vía Tailscale (usando la secret `N8N_SERVER_IP`)
+2. Clone el repositorio
+3. Ejecute `docker compose pull && docker compose up -d`
+
+Ejemplo:
+```yaml
+# .github/workflows/deploy-n8n.yml
+name: Deploy n8n
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'n8n/**'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to n8n server
+        uses: tailscale/github-action@v2
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          version: 1.73.0
+      - name: SSH and deploy
+        run: |
+          ssh -o StrictHostKeyChecking=no ubuntu@${{ secrets.N8N_SERVER_IP }} \
+            "cd repo/n8n && git pull && make start"
+```
+
+---
+
+## 📋 Inicio rápido (local)
+
+Si prefieres probar localmente:
+
+```bash
+# 1. Configurar variables (PostgreSQL y Redis externos)
+cp env.example .env
+nano .env
+
+# 2. Arrancar (valida conexiones antes de subir)
+make start
+
+# 3. Verificar que todo funciona
+make verify
+```
+
+Acceso: `https://<N8N_HOST>` ó `http://localhost:5678`
+
+---
+
+## 📈 Escalar workers
+
+```bash
+make scale N=3     # escalar a 3 workers
+make scale N=1     # reducir a 1 worker
+make status        # ver contenedores activos
+```
+
+Los workers se añaden/eliminan sin interrumpir el proceso principal ni los workflows en ejecución.
+
+---
+
+## 🔗 Networking (Headscale/Tailscale)
+
+**¿Por qué Headscale?**
+- Red privada entre todos tus servidores (VPS, PostgreSQL, Redis, etc.)
+- Sin exponer puertos públicos
+- Latencia baja
+- Encriptación WireGuard
+
+**Acceso a n8n:**
+```bash
+# Dentro de tu VPN Tailscale:
+http://100.64.0.5:5678   # IP Headscale de la VPS
+
+# O con hostname:
+http://n8n-server-aws:5678
+```
+
+**Acceso a PostgreSQL/Redis:**
+```bash
+# Desde la VPS (via Tailscale):
+psql -h 100.64.0.x -U n8n_user n8n
+redis-cli -h 100.64.0.y
+```
+
+---
+
+## 📋 Comandos disponibles
+
+```bash
+make start          # arrancar el stack
+make stop           # parar
+make restart        # reiniciar
+make update         # actualizar imagen (rolling: main → workers)
+make scale N=3      # escalar a N workers
+make verify         # verificar conectividad, health y workers
+make status         # estado de contenedores
+make logs           # logs de n8n-main en tiempo real
+make logs-worker    # logs de todos los workers
+make logs-all       # logs de todos los servicios
+make shell          # shell interactivo en n8n-main
+make urls           # mostrar URLs de acceso
+```
+
+---
+
+## Variables de entorno clave
+
+| Variable | Descripción | Obligatoria |
 |---|---|---|
-| **Desarrollo/Testing** | PostgreSQL + n8n monolítico | [📖 docker-compose/withPostgres/README_ES.md](docker-compose/withPostgres/README_ES.md) |
-| **Producción Escalable** | PostgreSQL + Redis + Workers | [📖 docker-compose/withPostgresAndWorker/README_ES.md](docker-compose/withPostgresAndWorker/README_ES.md) |
-| **Producción Traefik** | Traefik + SSL automático | [📖 docker-compose/subfolderWithSSL/README_ES.md](docker-compose/subfolderWithSSL/README_ES.md) |
-| **Configuración Caddy** | Reverse proxy Caddy | [📖 docker-caddy/caddy_config/README_ES.md](docker-caddy/caddy_config/README_ES.md) |
-| **Almacenamiento** | Archivos compartidos | [📖 docker-caddy/local_files/README_ES.md](docker-caddy/local_files/README_ES.md) |
-| **Recursos Limitados** | Para servidores compartidos | [📖 docker-compose/withPostgresOptimized/README_ES.md](docker-compose/withPostgresOptimized/README_ES.md) |
-| **Kubernetes** | Orquestación K8s | [📖 kubernetes/README_ES.md](kubernetes/README_ES.md) |
+| `POSTGRES_HOST` | IP del servidor PostgreSQL | ✅ |
+| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | Credenciales PG | ✅ |
+| `REDIS_HOST` | IP del servidor Redis | ✅ |
+| `REDIS_PASSWORD` | Contraseña Redis | ✅ |
+| `N8N_HOST` | Dominio de n8n | ✅ |
+| `N8N_ENCRYPTION_KEY` | Clave de cifrado (nunca cambiar en prod) | ✅ |
+| `WEBHOOK_URL` | URL pública para webhooks | ✅ |
+| `N8N_WORKER_REPLICAS` | Número de workers iniciales | por defecto: 2 |
+
+> Genera un encryption key seguro: `openssl rand -hex 32`
 
 ---
 
-## 🎯 Elegir la Configuración Adecuada
+## Requisitos del servidor PostgreSQL externo
 
-### 1️⃣ **withPostgres** (Recomendado para Desarrollo/Testing)
+Crear usuario y base de datos:
 
-- **Complejidad**: ⭐ Baja
-- **Componentes**: PostgreSQL + n8n (monolítico)
-- **Casos de uso**: Desarrollo, testing, entornos pequeños
-- **Escalabilidad**: Limitada (~5 flujos simultáneos)
-- **Recursos**: ~500MB RAM
+```sql
+CREATE DATABASE n8n;
+CREATE USER n8n_user WITH ENCRYPTED PASSWORD 'password-seguro';
+GRANT ALL PRIVILEGES ON DATABASE n8n TO n8n_user;
+-- PostgreSQL 15+:
+GRANT ALL ON SCHEMA public TO n8n_user;
+```
 
-**Inicio rápido:**
+Permitir conexión desde la IP del servidor de n8n en `pg_hba.conf`:
+```
+host  n8n  n8n_user  <IP-servidor-n8n>/32  scram-sha-256
+```
+
+---
+
+## Seguridad
+
+| Punto | Configuración recomendada |
+|---|---|
+| TLS | Proxy inverso (Caddy/Nginx) maneja HTTPS. n8n interno en HTTP |
+| Puertos | Solo 5678 expuesto localmente — proxy inverso en 443 |
+| `.env` | En `.gitignore`. Nunca subirlo al repositorio |
+| `N8N_ENCRYPTION_KEY` | Generar una vez con `openssl rand -hex 32`. No cambiar después |
+| Contraseñas | Mínimo 32 caracteres, sin caracteres especiales en YAML |
+| Red | Idealmente acceso al PG/Redis via Headscale/VPN privada |
+
+---
+
+## 🔧 Troubleshooting
+
+### Terraform
+
+**Error: "Acceso denegado a AWS/Azure/OVH"**
 ```bash
-cd docker-compose/withPostgres
-nano .env  # Configurar contraseñas
-docker-compose up -d
-# Acceso: http://localhost:5678
+# Verifica que las credenciales estén configuradas:
+# AWS
+echo $AWS_ACCESS_KEY_ID
+
+# Azure
+echo $ARM_CLIENT_ID
+
+# OVHcloud
+echo $OVH_APPLICATION_KEY
 ```
 
-**📖 Documentación:** [Guía Completa](docker-compose/withPostgres/README_ES.md)
-
----
-
-### 2️⃣ **withPostgresAndWorker** (Recomendado para Producción Crítica)
-
-- **Complejidad**: ⭐⭐⭐ Media-Alta
-- **Componentes**: PostgreSQL + Redis + n8n Server + Worker(s)
-- **Casos de uso**: Producción, carga alta, flujos complejos
-- **Escalabilidad**: Alta (múltiples workers)
-- **Recursos**: ~2GB RAM (base)
-
-**Inicio rápido:**
+**Error: "terraform.tfvars no encontrado"**
 ```bash
-cd docker-compose/withPostgresAndWorker
-nano .env  # Configurar contraseñas
-docker-compose up -d
-docker-compose scale n8n-worker=3  # Agregar workers
+# Edita el archivo con tus credenciales
+cd terraform/aws  # o azure/ u ovhcloud/
+cp ../README.md .  # copiar README para ver ejemplos
+nano terraform.tfvars
 ```
 
-**📖 Documentación:** [Guía Completa](docker-compose/withPostgresAndWorker/README_ES.md)
-
----
-
-### 3️⃣ **subfolderWithSSL** (Recomendado para Producción Segura con Traefik)
-
-- **Complejidad**: ⭐⭐ Media
-- **Componentes**: Traefik + n8n + certificados SSL automáticos
-- **Casos de uso**: Producción internet-facing, seguridad máxima
-- **Escalabilidad**: Media
-- **Recursos**: ~1GB RAM
-
-**Inicio rápido:**
+**La VM no inicia cloud-init**
 ```bash
-cd docker-compose/subfolderWithSSL
-nano .env  # Configurar: DOMAIN_NAME, SSL_EMAIL, DATA_FOLDER
-mkdir -p ~/n8n-data/letsencrypt
-chmod 600 ~/n8n-data/letsencrypt/acme.json
-docker-compose up -d
-# Acceso: https://tu-dominio.com/n8n
+# SSH a la VPS e inspecciona los logs
+ssh ubuntu@<IP-pública>
+tail -50 /var/log/cloud-init-n8n.log
+
+# Verifica que Tailscale se conectó:
+tailscale status
 ```
 
-**📖 Documentación:** [Guía Completa](docker-compose/subfolderWithSSL/README_ES.md)
-
----
-
-### 4️⃣ **docker-caddy** (Recomendado para Producción Estándar)
-
-- **Complejidad**: ⭐⭐ Media
-- **Componentes**: Caddy + n8n + certificados automáticos
-- **Casos de uso**: Producción con dominio propio, alternativa a Traefik
-- **Escalabilidad**: Media
-- **Recursos**: ~1GB RAM
-
-**Inicio rápido:**
+**Tailscale no se conecta a Headscale**
 ```bash
-cd docker-caddy
-nano .env  # Configurar dominio
-docker-compose up -d
-# Acceso: https://tu-dominio.com
+# En la VPS, verifica conectividad:
+curl -I https://headscale.tudominio.com
+tailscale debug stat
 ```
 
-**Subdocumentación:**
-- [🔧 Caddy Config](docker-caddy/caddy_config/README_ES.md)
-- [📁 Local Files](docker-caddy/local_files/README_ES.md)
+### n8n
 
----
-
-### 5️⃣ **withPostgresOptimized** (⭐ NUEVO - Para Recursos Limitados)
-
-- **Complejidad**: ⭐ Baja
-- **Componentes**: n8n optimizado (usa PostgreSQL/Redis existentes)
-- **Casos de uso**: Servidores locales, VPS compartidas, desarrollo
-- **Escalabilidad**: Limitada (5-10 flujos simultáneos)
-- **Recursos**: Solo 1.5GB RAM, 1.5 vCPU
-
-**Ideal para:**
-- ✅ Servidores con otros proyectos corriendo
-- ✅ VPS con recursos limitados (4GB RAM total)
-- ✅ Desarrollo y testing
-- ✅ Se conecta a PostgreSQL/Redis existentes
-- ✅ No duplica servicios
-
-**Inicio rápido:**
+**n8n no arranca**
 ```bash
-cd docker-compose/withPostgresOptimized
-# Inicializar PostgreSQL (si no existe)
-chmod +x init-data.sh
-psql -h localhost -U postgres -f init-data.sh
-# Configurar credenciales
-nano .env
-# Levantar n8n
-docker-compose up -d
-# Acceso: http://localhost:5678
+make logs          # ver por qué falla
+make verify        # verificar conectividad con PG y Redis
 ```
 
-**📖 Documentación:** [Guía Completa](docker-compose/withPostgresOptimized/README_ES.md)
-
----
-
-### 6️⃣ **Kubernetes** (Recomendado para Orquestación Empresarial)
-
-- **Complejidad**: ⭐⭐⭐⭐ Alta
-- **Componentes**: Manifiestos YAML para K8s
-- **Casos de uso**: Producción empresarial, auto-escalado
-- **Escalabilidad**: Infinita (horizontal)
-- **Recursos**: Configurable
-
-**Inicio rápido:**
+**Workers no procesan ejecuciones**
 ```bash
-cd kubernetes
-kubectl apply -f namespace.yaml
-kubectl apply -f postgres-secret.yaml
-kubectl apply -f postgres-configmap.yaml
-kubectl apply -f postgres-*.yaml
-kubectl apply -f n8n-*.yaml
-# Acceso: http://<EXTERNAL-IP>:5678
+make logs-worker   # revisar errores en workers
+make scale N=2     # reiniciar con 2 workers
 ```
 
-**📖 Documentación:** [Guía Kubernetes Completa](kubernetes/README_ES.md)
-
----
-
-## 📊 Comparativa de Configuraciones
-
-| Característica | withPostgres | withPostgres<br/>Optimized | withPostgres<br/>AndWorker | subfolderWithSSL | docker-caddy | Kubernetes |
-|---|---|---|---|---|---|---|
-| **Complejidad** | ⭐ | ⭐ | ⭐⭐⭐ | ⭐⭐ | ⭐⭐ | ⭐⭐⭐⭐ |
-| **BD Externa** | ✅ Incluida | ✅ Existente | ✅ Incluida | ❌ | ✅ | ✅ |
-| **SSL/TLS** | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ |
-| **Reverse Proxy** | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ |
-| **Escalabilidad** | Baja | Muy Baja | Alta | Media | Media | ✅ Infinita |
-| **Workers** | Monolítico | Monolítico | ✅ Múltiples | Monolítico | Monolítico | ✅ Múltiples |
-| **Redis Queue** | ❌ | Opcional | ✅ | ❌ | ❌ | ❌ |
-| **Auto-scaling** | ❌ | ❌ | Manual | ❌ | ❌ | ✅ Automático |
-| **Ideal para** | Desarrollo | Recursos<br/>Limitados | Producción | Producción | Producción | Empresa |
-| **Costo de Recursos** | Bajo | Muy Bajo | Alto | Medio | Medio | Variable |
-| **Internet-Ready** | ⚠️ No | ⚠️ No | ⚠️ No | ✅ Sí | ✅ Sí | ✅ Sí |
-
----
-
-## 🔧 Requisitos Previos
-
-### Para Todas las Configuraciones
-
-- **Docker**: >= 20.10
-- **Docker Compose**: >= 1.29 (solo Docker Compose)
-- **SO**: Linux, macOS o Windows (WSL2)
-- **RAM mínima**: 2GB
-- **Disco**: 20GB mínimo (50GB recomendado)
-
-### Para Configuraciones SSL (subfolderWithSSL, docker-caddy)
-
-- **Dominio propio**: ej: `tudominio.com`
-- **Acceso a DNS**: Poder configurar registros A
-- **Puerto 443 abierto**: En firewall y router
-- **Email válido**: Para notificaciones de certificados
-
-### Para Kubernetes
-
-- **Cluster Kubernetes**: >= 1.19
-- **kubectl**: Configurado y con acceso al cluster
-- **Helm** (opcional): Para facilitar despliegues
-- **Storage provisioner**: Para PersistentVolumeClaim
-
----
-
-## 🎓 Guías de Aprendizaje Recomendadas
-
-### Para Principiantes
-
-1. Leer esta guía general (README.md)
-2. Revisar [docker-compose/withPostgres/README_ES.md](docker-compose/withPostgres/README_ES.md)
-3. Desplegar localmente con **withPostgres**
-4. Crear primeros flujos de n8n
-5. Experimentar con integraciones
-
-### Para Desarrolladores
-
-1. Leer todas las documentaciones
-2. Desplegar [docker-compose/withPostgresAndWorker](docker-compose/withPostgresAndWorker/README_ES.md)
-3. Personalizar configuraciones
-4. Implementar CI/CD
-5. Contribuir al repositorio
-
-### Para DevOps/SRE
-
-1. Revisar todas las configuraciones
-2. Estudiar [docker-compose/subfolderWithSSL/README_ES.md](docker-compose/subfolderWithSSL/README_ES.md)
-3. Desplegar con Traefik o Caddy
-4. Implementar [kubernetes/README_ES.md](kubernetes/README_ES.md)
-5. Configurar monitoreo y alertas
-
----
-
-## 📚 Documentación Detallada por Módulo
-
-### Docker Compose - Configuración Simple
-📍 **Ubicación**: `docker-compose/withPostgres/`  
-📖 **Documentación**: [Leer Guía Completa](docker-compose/withPostgres/README_ES.md)
-
-**Contenido:**
-- Instalación paso a paso
-- Configuración de PostgreSQL
-- Comandos útiles
-- Troubleshooting
-- Estrategia de backups
-- Seguridad y mejores prácticas
-
----
-
-### Docker Compose - Distribuida con Workers
-📍 **Ubicación**: `docker-compose/withPostgresAndWorker/`  
-📖 **Documentación**: [Leer Guía Completa](docker-compose/withPostgresAndWorker/README_ES.md)
-
-**Contenido:**
-- Arquitectura distribuida
-- PostgreSQL + Redis + Workers
-- Escalabilidad horizontal
-- Monitoreo de flujos
-- Gestión de colas
-- Producción avanzada
-
----
-
-### Docker Compose - Producción Segura (Traefik)
-📍 **Ubicación**: `docker-compose/subfolderWithSSL/`  
-📖 **Documentación**: [Leer Guía Completa](docker-compose/subfolderWithSSL/README_ES.md)
-
-**Contenido:**
-- Traefik como reverse proxy
-- SSL/TLS automático con Let's Encrypt
-- Configuración de dominio
-- Seguridad en producción
-- Certificados automáticos
-- Acceso desde internet seguro
-
----
-
-### Docker Caddy - Reverse Proxy
-📍 **Ubicación**: `docker-caddy/caddy_config/`  
-📖 **Documentación**: [Leer Guía Completa](docker-caddy/caddy_config/README_ES.md)
-
-**Contenido:**
-- Sintaxis y configuración de Caddyfile
-- Múltiples dominios
-- Parámetros de reverse proxy
-- Certificados SSL
-- Headers de seguridad
-- Casos de uso avanzados
-
----
-
-### Almacenamiento Compartido
-📍 **Ubicación**: `docker-caddy/local_files/`  
-📖 **Documentación**: [Leer Guía Completa](docker-caddy/local_files/README_ES.md)
-
-**Contenido:**
-- Montaje de volúmenes
-- Subir y descargar archivos
-- Permisos y seguridad
-- Casos de uso comunes
-- Sincronización de datos
-- Limpiar archivos antiguos
-
----
-
-### Kubernetes - Orquestación Empresarial
-📍 **Ubicación**: `kubernetes/`  
-📖 **Documentación**: [Leer Guía Completa](kubernetes/README_ES.md)
-
-**Contenido:**
-- Manifiestos YAML explicados
-- Namespace, Secrets, ConfigMaps
-- Deployments y Services
-- PersistentVolumeClaim
-- Despliegue paso a paso
-- Escalabilidad y monitoreo
-- Seguridad en K8s
-
----
-
-## 🚀 Guía Rápida de Despliegue
-
-### Paso 1: Clonar Repositorio
-
+**No se puede conectar a PostgreSQL externo**
 ```bash
-git clone https://github.com/n8n-io/n8n-hosting.git
-cd n8n-hosting/n8n-hosting-main
-ls -la  # Ver estructuras disponibles
+nc -zv $POSTGRES_HOST 5432   # verificar puerto TCP
+# Revisar pg_hba.conf en el servidor PostgreSQL
+# Revisar firewall: ufw allow from <IP-n8n> to any port 5432
 ```
 
-### Paso 2: Elegir Configuración
-
+**No se puede conectar a Redis externo**
 ```bash
-# Opción A: Desarrollo
-cd docker-compose/withPostgres
-
-# Opción B: Producción escalable
-cd docker-compose/withPostgresAndWorker
-
-# Opción C: Producción SSL/Traefik
-cd docker-compose/subfolderWithSSL
-
-# Opción D: Producción SSL/Caddy
-cd docker-caddy
-
-# Opción E: Kubernetes
-cd kubernetes
+nc -zv $REDIS_HOST 6379
+# Revisar redis.conf: bind 0.0.0.0 o la IP específica
+# Revisar firewall: ufw allow from <IP-n8n> to any port 6379
 ```
 
-### Paso 3: Leer Documentación Específica
-
-```bash
-# Ver documentación detallada
-cat README_ES.md
-
-# O abrir en navegador
-# Ver links en la tabla anterior
-```
-
-### Paso 4: Configurar Variables
-
-```bash
-# Ver variables actuales
-cat .env
-
-# Editar con valores seguros
-nano .env
-
-# Generar contraseñas aleatorias
-openssl rand -base64 32  # Ejecutar varias veces
-```
-
-### Paso 5: Desplegar
-
-```bash
-# Para Docker Compose
-docker-compose pull
-docker-compose up -d
-
-# Para Kubernetes
-kubectl apply -f .
-```
+**Encryption key perdida**
+> Si pierdes la `N8N_ENCRYPTION_KEY`, las credenciales guardadas en n8n quedarán inaccesibles. Guárdalas en un lugar seguro (Vault, password manager).
 
 ---
 
-## 💡 Tips y Mejores Prácticas
+## 📚 Referencias
 
-### Selecciona por Caso de Uso
-
-```
-¿Dónde ejecutarás n8n?
-
-├─ LOCAL/PRUEBAS
-│  ├─ Servidor dedicado: withPostgres
-│  │  🎯 Rápido de instalar, bajo consumo
-│  └─ Servidor compartido: withPostgresOptimized
-│     🎯 Usa BD existente, mínimo consumo
-
-├─ PRODUCCIÓN (UN SERVIDOR)
-│  ├─ Sin HTTPS: withPostgres
-│  └─ Con HTTPS: docker-caddy (más simple)
-
-├─ PRODUCCIÓN (MÚLTIPLES SERVIDORES)
-│  ├─ Alta carga: withPostgresAndWorker
-│  └─ Máxima seguridad: subfolderWithSSL
-
-└─ PRODUCCIÓN EMPRESARIAL
-   └─ Usa: Kubernetes
-      ✓ Auto-escalado
-      ✓ Alta disponibilidad
-      ✓ Actualizaciones sin downtime
-```
-
-### Seguridad
-
-- ✅ Cambiar TODAS las contraseñas en `.env`
-- ✅ Usar contraseñas mínimo 32 caracteres
-- ✅ Nunca commitear `.env` a Git
-- ✅ Usar SSL/TLS en producción
-- ✅ Implementar backups automáticos
-- ✅ Monitorear logs regularmente
-
-### Rendimiento
-
-- ✅ Ajustar recursos según carga
-- ✅ Usar volumenes persistentes
-- ✅ Limpiar datos antiguos regularmente
-- ✅ Implementar health checks
-- ✅ Configurar límites de recursos
-
----
-
-## 🔗 Diagrama de Decisión
-
-```
-┌─ ¿Qué necesitas? ─────────────────────────────────┐
-│                                                     │
-│  Comenzar hoy                                      │
-│  └─ Usa withPostgres                              │
-│     📖 Ver: docker-compose/withPostgres/          │
-│                                                     │
-│  Producción escalable                              │
-│  └─ Usa withPostgresAndWorker                     │
-│     📖 Ver: docker-compose/withPostgresAndWorker/ │
-│                                                     │
-│  Producción segura + dominio                       │
-│  ├─ Usa subfolderWithSSL (Traefik)                │
-│  │  📖 Ver: docker-compose/subfolderWithSSL/      │
-│  └─ Usa docker-caddy (más simple)                 │
-│     📖 Ver: docker-caddy/                         │
-│                                                     │
-│  Empresa + orquestación                            │
-│  └─ Usa Kubernetes                                │
-│     📖 Ver: kubernetes/                           │
-│                                                     │
-└─────────────────────────────────────────────────────┘
-```
-
----
-
-## 📞 Centro de Ayuda
-
-### Documentación Rápida
-
-| Pregunta | Documentación |
-|----------|---|
-| ¿Cómo instalar localmente? | [withPostgres/README_ES.md](docker-compose/withPostgres/README_ES.md) |
-| ¿Cómo escalar en producción? | [withPostgresAndWorker/README_ES.md](docker-compose/withPostgresAndWorker/README_ES.md) |
-| ¿Cómo usar SSL/HTTPS? | [subfolderWithSSL/README_ES.md](docker-compose/subfolderWithSSL/README_ES.md) |
-| ¿Cómo configurar Caddy? | [caddy_config/README_ES.md](docker-caddy/caddy_config/README_ES.md) |
-| ¿Cómo gestionar archivos? | [local_files/README_ES.md](docker-caddy/local_files/README_ES.md) |
-| ¿Cómo usar Kubernetes? | [kubernetes/README_ES.md](kubernetes/README_ES.md) |
-
-### Enlaces Externos
-
-- **n8n Docs**: https://docs.n8n.io/
-- **n8n Community**: https://community.n8n.io/
-- **Docker**: https://www.docker.com/
-- **Kubernetes**: https://kubernetes.io/
-
----
-
-## ❓ Preguntas Frecuentes
-
-**P: ¿Por dónde empiezo?**  
-R: Lee esta guía y luego consulta [withPostgres/README_ES.md](docker-compose/withPostgres/README_ES.md)
-
-**P: ¿Cuál es la mejor para producción?**  
-R: Depende: subfolderWithSSL para seguridad, Kubernetes para escalabilidad
-
-**P: ¿Dónde está toda la documentación?**  
-R: En los archivos README_ES.md de cada carpeta (ver tabla de documentación)
-
-**P: ¿Cómo agrego más workers?**  
-R: Solo en withPostgresAndWorker: `docker-compose scale n8n-worker=3`
-
-**P: ¿Es seguro para producción?**  
-R: Sí, especialmente subfolderWithSSL y docker-caddy con SSL
-
----
-
-## 🎯 Mapeo de Archivos Importantes
-
-```
-Para CADA CONFIGURACIÓN, encontrarás:
-
-✅ README_ES.md          - Guía completa en español
-✅ docker-compose.yml    - Definición de servicios
-✅ .env                  - Variables de entorno
-✅ init-data.sh          - Script inicialización (si aplica)
-```
-
-**Documentación disponible en:**
-```
-docker-compose/withPostgres/README_ES.md
-docker-compose/withPostgresOptimized/README_ES.md  ⭐ NUEVO
-docker-compose/withPostgresAndWorker/README_ES.md
-docker-compose/subfolderWithSSL/README_ES.md
-docker-caddy/README_ES.md
-docker-caddy/caddy_config/README_ES.md
-docker-caddy/local_files/README_ES.md
-kubernetes/README_ES.md
-```
-
----
-
-## 📝 Estado del Proyecto
-
-**Versión**: 1.0  
-**Actualizado**: 2024  
-**Compatible con n8n**: >= 1.0  
-**Estado**: ✅ Production-Ready  
-
-### Documentación Incluida
-
-- ✅ 8 READMEs profesionales en español (incluye withPostgresOptimized ⭐ NUEVO)
-- ✅ Análisis detallado de cada archivo
-- ✅ Guías paso a paso
-- ✅ Troubleshooting completo
-- ✅ Estrategias de seguridad
-- ✅ Mejores prácticas
-
----
-
-## 🚀 Próximos Pasos
-
-1. **Selecciona** tu configuración en la tabla anterior
-2. **Abre** el README_ES.md correspondiente
-3. **Sigue** la guía paso a paso
-4. **Despliega** localmente primero
-5. **Escala** a producción cuando esté listo
-
----
-
-**¿Listo para comenzar? Selecciona una carpeta de arriba y comienza tu viaje con n8n.** 🚀
-
-**Todas las documentaciones están en español, son profesionales y están listas para producción.** ✅
-
+- [Terraform — Infraestructura](./terraform/README.md)
+- [n8n — Documentación oficial](https://docs.n8n.io/)
+- [Headscale — VPN de código abierto](https://github.com/juanfont/headscale)
+- [Docker Compose — Documentación](https://docs.docker.com/compose/)

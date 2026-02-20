@@ -1,0 +1,142 @@
+# =============================================================================
+# .github/workflows/deploy-n8n.yml
+#
+# Deploy automático de n8n en cada push a main.
+# Conecta al servidor via SSH (sobre Tailscale/Headscale).
+#
+# GitHub Secrets requeridos:
+#   SSH_PRIVATE_KEY     — Clave SSH privada para acceder al servidor
+#   N8N_ENCRYPTION_KEY  — Clave de cifrado de n8n
+#   POSTGRES_PASSWORD   — Contraseña de PostgreSQL externo
+#   REDIS_PASSWORD      — Contraseña de Redis externo
+#
+# GitHub Variables (Settings > Variables):
+#   N8N_SERVER_IP     — IP Headscale del servidor (100.64.x.x)
+#   SSH_USER          — Usuario SSH (ej: ubuntu)
+#   DEPLOY_PATH       — Ruta del proyecto en el servidor (ej: /opt/n8n)
+#   N8N_HOST          — Dominio de n8n (ej: n8n.tudominio.com)
+#   N8N_WORKER_REPLICAS — Número de workers (ej: 2)
+# =============================================================================
+
+name: Deploy n8n
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docker-compose.yml"
+      - "env.example"
+      - "scripts/**"
+      - ".github/workflows/deploy-n8n.yml"
+
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: "Número de workers a desplegar"
+        required: false
+        default: "2"
+
+env:
+  SSH_USER:   ${{ vars.SSH_USER || 'ubuntu' }}
+  DEPLOY_PATH: ${{ vars.DEPLOY_PATH || '/opt/n8n' }}
+
+jobs:
+  # ── Validación ───────────────────────────────────────────────────────────────
+  validate:
+    name: Validar scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar shellcheck
+        run: sudo apt-get install -y shellcheck
+
+      - name: Shellcheck scripts
+        run: |
+          find scripts/ -name "*.sh" -exec shellcheck --severity=warning {} +
+          echo "shellcheck OK"
+
+      - name: yamllint docker-compose
+        run: |
+          pip install yamllint -q
+          yamllint -d relaxed docker-compose.yml
+          echo "yamllint OK"
+
+  # ── Deploy ────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy en servidor n8n
+    needs: validate
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          cat >> ~/.ssh/config << EOF
+          Host *
+            StrictHostKeyChecking no
+            ServerAliveInterval 30
+            ConnectTimeout 15
+          EOF
+
+      - name: Verificar conectividad
+        run: |
+          SERVER_IP="${{ vars.N8N_SERVER_IP }}"
+          if [ -z "$SERVER_IP" ]; then
+            echo "ERROR: Variable N8N_SERVER_IP no configurada en GitHub Variables"
+            exit 1
+          fi
+          ssh -o ConnectTimeout=10 "${{ env.SSH_USER }}@$SERVER_IP" "echo 'Conexión OK'"
+
+      - name: Deploy n8n
+        run: |
+          SERVER_IP="${{ vars.N8N_SERVER_IP }}"
+          WORKERS="${{ github.event.inputs.workers || vars.N8N_WORKER_REPLICAS || '2' }}"
+
+          ssh "${{ env.SSH_USER }}@$SERVER_IP" bash << REMOTE
+            set -euo pipefail
+
+            DEPLOY_PATH="${{ env.DEPLOY_PATH }}"
+            cd "\$DEPLOY_PATH"
+
+            echo "--- [1/4] git pull ---"
+            git fetch origin main
+            git reset --hard origin/main
+
+            echo "--- [2/4] Actualizar imagen ---"
+            docker compose pull
+
+            echo "--- [3/4] Arrancar n8n main ---"
+            docker compose up -d --no-deps --remove-orphans n8n
+
+            echo "--- [4/4] Escalar workers a $WORKERS ---"
+            docker compose up -d --no-deps --scale n8n-worker="$WORKERS" n8n-worker
+
+            echo "--- Verificar health ---"
+            elapsed=0
+            until curl -sf http://localhost:5678/healthz; do
+              if [ "\$elapsed" -ge 120 ]; then
+                echo "ERROR: n8n no respondió en 120s"
+                docker compose logs --tail=30 n8n
+                exit 1
+              fi
+              sleep 5
+              elapsed=\$((elapsed + 5))
+            done
+
+            echo "--- Deploy completado en \$(hostname) ---"
+            echo "--- Workers activos: ---"
+            docker compose ps --filter "name=n8n-worker"
+          REMOTE
+
+      - name: Resumen del deploy
+        if: success()
+        run: |
+          echo "✅ n8n desplegado en ${{ vars.N8N_HOST || 'servidor' }}"
+          echo "   Workers: ${{ github.event.inputs.workers || vars.N8N_WORKER_REPLICAS || '2' }}"
+          echo "   Commit: ${{ github.sha }}"
